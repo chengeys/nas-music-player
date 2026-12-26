@@ -1,7 +1,7 @@
 /* 知行音乐 Service Worker v1 */
-const CACHE = "zmusic-v98";
+const CACHE = "zmusic-v99";
 // 注意：catalog.js 不预缓存（走网络优先），避免大文件导致安装失败
-const SHELL = ["./","./index.html","./style.css?v=9.64","./app.js?v=9.64","./cloud.js?v=9.64","./manifest.json","./icon.svg"];
+const SHELL = ["./","./index.html","./style.css?v=9.66","./app.js?v=9.66","./cloud.js?v=9.66","./manifest.json","./icon.svg"];
 
 // NAS 认证头（由页面 postMessage 传入）
 // v9.12 起同步持久化到 IndexedDB：SW 内存变量在 SW 被系统回收重启后会清零
@@ -111,6 +111,8 @@ self.addEventListener("fetch", e=>{
     })());
     return;
   }
+  // 跨域接口（如 lrclib 歌词库）不进 SW 缓存：缓存优先会把歌词查询结果冻住（v9.66）
+  if(u.origin!==self.location.origin) return;
   e.respondWith(
     caches.match(e.request).then(hit=>hit||fetch(e.request).then(r=>{
       if(!r.ok) return r;

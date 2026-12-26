@@ -1,7 +1,7 @@
 /* 知行音乐 v1 — NAS 私有曲库播放器 */
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VER = "v9.65 2026-11-28";
+const APP_VER = "v9.66 2026-12-26";
 
 /* v9.43 换域名搬家：新地址带 #mv1=<base64> 打开时，先把旧地址带来的本地数据写入本域名（必须在读 cfg 前） */
 (function(){ try{
@@ -197,13 +197,122 @@ function getSongMeta(song){
   metaCache[song.p]=p;
   return p;
 }
+/* 联网找歌词兜底（v9.66）：文件没内嵌歌词时，按歌名+歌手去 lrclib 歌词库匹配同步歌词。
+   歌名必须对上、给了歌手歌手也必须对上，防同名串歌；翻唱版用原唱名查（标题里的 cover：原唱）。
+   结果存本机：找到的长期用，没找到的 7 天后再试，免得每播一次查一次。 */
+const LYR_KEY="zmusic.lyr.v1";
+function lyrCacheLoad(){ try{ return JSON.parse(localStorage.getItem(LYR_KEY)||"{}"); }catch(e){ return {}; } }
+function lyrCacheSave(c){
+  try{
+    const ks=Object.keys(c);
+    if(ks.length>400){ ks.sort((x,y)=>(c[x].ts||0)-(c[y].ts||0)); ks.slice(0,ks.length-400).forEach(k=>delete c[k]); }
+    localStorage.setItem(LYR_KEY, JSON.stringify(c));
+  }catch(e){ try{ localStorage.removeItem(LYR_KEY); }catch(_){} }
+}
+function normName(s){ return (s||"").toLowerCase().replace(/[\s\-_·・.,，。:：;；'"“”‘’()（）\[\]【】]/g,""); }
+function lyricQuery(song){
+  let t=(song.t||"").trim(), a=(song.a||"").trim(), orig="";
+  if(!t){ // 曲库没解析出歌名时用文件名兜底：歌名 - 歌手
+    const fn=(song.p||"").split("/").pop().replace(/\.[^.]+$/,"");
+    const parts=fn.split(/\s+-\s+/);
+    if(parts.length>=2){ t=parts[0].trim(); if(!a) a=parts[parts.length-1].trim(); }
+    else t=fn.trim();
+  }
+  const m=t.match(/^(.*?)[\s_\-—·]*(?:cover|翻唱)\s*[:：]?\s*(.*)$/i);
+  if(m && m[1].trim()){ t=m[1].trim(); orig=(m[2]||"").replace(/[)）\]]\s*$/,"").trim(); }
+  t=t.replace(/[\s_\-—·]*[\(（][^)）]*(?:live|现场|remix|dj|cover|翻唱)[^)）]*[\)）]\s*$/i,"").trim();
+  const artists=[];
+  if(orig) artists.push(orig);
+  if(a && a!==orig) artists.push(a);
+  return {title:t, artists};
+}
+async function lrclibSearch(title, artist){
+  const u="https://lrclib.net/api/search?track_name="+encodeURIComponent(title)
+        +(artist?"&artist_name="+encodeURIComponent(artist):"");
+  const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),8000);
+  try{
+    const r=await fetch(u,{signal:ctl.signal});
+    if(!r.ok) return null; // 限流/服务器错误：与「查了没有」分开，免得误记 7 天查不到
+    const j=await r.json();
+    return Array.isArray(j)?j:[];
+  }catch(e){ return null; } finally{ clearTimeout(to); }
+}
+function pickLyrics(results, title, artist){
+  const nt=normName(title), na=normName(artist);
+  let best=null, bestScore=-1;
+  for(const r of results||[]){
+    const lrc=r.syncedLyrics||r.plainLyrics;
+    if(!lrc || normName(r.trackName)!==nt) continue;
+    let score=r.syncedLyrics?2:1;
+    if(na){
+      const ra=normName(r.artistName);
+      if(ra===na) score+=4;
+      else if(ra.includes(na)||na.includes(ra)) score+=2;
+      else continue;
+    }
+    if(score>bestScore){ bestScore=score; best={lrc, synced:!!r.syncedLyrics}; }
+  }
+  return best;
+}
+const lyrInflight={};
+function fetchOnlineLyrics(song){
+  if(lyrInflight[song.p]) return lyrInflight[song.p];
+  const p=fetchOnlineLyricsInner(song);
+  lyrInflight[song.p]=p;
+  p.then(()=>{ delete lyrInflight[song.p]; }, ()=>{ delete lyrInflight[song.p]; });
+  return p;
+}
+async function fetchOnlineLyricsInner(song){
+  const cache=lyrCacheLoad(), hit=cache[song.p];
+  if(hit){
+    if(hit.lrc) return hit.lrc;
+    if(hit.none && Date.now()-(hit.ts||0)<7*864e5) return null;
+  }
+  const q=lyricQuery(song);
+  let found=null, plain=null, hadError=false;
+  if(q.title){
+    for(const artist of [...q.artists, ""]){
+      const res=await lrclibSearch(q.title, artist);
+      if(res===null){ hadError=true; continue; }
+      const pick=pickLyrics(res, q.title, artist);
+      if(pick && pick.synced){ found=pick.lrc; break; }
+      if(pick && !plain) plain=pick.lrc;
+    }
+  }
+  const lrc=found||plain;
+  if(lrc || !hadError){ // 查成功才记缓存；限流/断网不记，下次播放再试
+    const c2=lyrCacheLoad(); // 保存前重读合并：与预取的并发查询互不覆盖
+    c2[song.p]=lrc?{lrc, ts:Date.now()}:{none:1, ts:Date.now()};
+    lyrCacheSave(c2);
+  }
+  return lrc;
+}
+/* 预取时把联网歌词也备好，切歌时直接显示 */
+function warmMeta(song){
+  getSongMeta(song).then(m=>{
+    if(!m.lyrics) return fetchOnlineLyrics(song).then(lrc=>{ if(lrc) m.lyrics=parseLRC(lrc); });
+  }).catch(()=>{});
+}
 /* 歌词/封面到达后应用：播放页只显示歌词，封面进详情页（迷你条小图保留） */
 function applyMeta(song){
   lyricsLoading=true;
   getSongMeta(song).then(m=>{
     if(queue[qi]!==song) return;
-    lyricsLoading=false;
-    curLyrics=m.lyrics||[]; renderLyrics();
+    curLyrics=m.lyrics||[];
+    lyricsLoading=!m.lyrics; // 没内嵌歌词：联网找，期间显示加载中
+    renderLyrics();
+    if(!m.lyrics){
+      fetchOnlineLyrics(song).then(lrc=>{
+        if(lrc) m.lyrics=parseLRC(lrc);
+        if(queue[qi]!==song) return;
+        lyricsLoading=false;
+        if(m.lyrics) curLyrics=m.lyrics;
+        renderLyrics();
+      }).catch(()=>{
+        if(queue[qi]!==song) return;
+        lyricsLoading=false; renderLyrics();
+      });
+    }
     curCoverUrl=m.coverUrl||"";
     if(curCoverUrl){ $("miniCover").src=curCoverUrl; $("miniCover").classList.remove("hide"); }
     const ci=$("fpCoverImg"), cp=$("fpCoverPh"); // v9.39：唱片中心标
@@ -236,7 +345,7 @@ function renderLyrics(){
   const el=$("fpLyrics"); el.innerHTML=""; curLrcIdx=-1;
   const cl0=$("fpCurLine"); if(cl0) cl0.textContent=""; // v9.39
   if(!curLyrics.length){
-    el.innerHTML='<div class="lrc-line">'+(lyricsLoading?"歌词加载中…":"这首歌没有内嵌歌词")+'</div>'; return;
+    el.innerHTML='<div class="lrc-line">'+(lyricsLoading?"歌词加载中…":"没找到歌词")+'</div>'; return;
   }
   curLyrics.forEach(l=>{
     const d=document.createElement("div");
@@ -758,7 +867,7 @@ function prefetchNext(){
     const start=()=>{
       if(queue[(qi+1)%queue.length]!==n){ n._prefetching=false; return; }
       blobUrl(n).catch(()=>{}).finally(()=>{ n._prefetching=false; });
-      getSongMeta(n).catch(()=>{});
+      warmMeta(n);
     };
     /* 串行化（v9.27）：当前歌整曲还在下载时，预取排队等它下完——窄通道上两首整曲并发会互相堵死 */
     const cur=queue[qi];
@@ -1010,7 +1119,7 @@ if(qi>=queue.length-1){
     if(auto) toast(runMode?"🏃 已接上节奏燃曲 ♪":"已接上推荐歌单 ♪", "", 2500);
     // 刚接上的第一首立即预取
     const ns=queue[qi+1];
-    if(ns && !objCache[ns.p]){ ns._prefetching=true; blobUrl(ns).catch(()=>{}).finally(()=>{ns._prefetching=false;}); getSongMeta(ns).catch(()=>{}); }
+    if(ns && !objCache[ns.p]){ ns._prefetching=true; blobUrl(ns).catch(()=>{}).finally(()=>{ns._prefetching=false;}); warmMeta(ns); }
   }
 }
 const n=(qi+1)%queue.length;
